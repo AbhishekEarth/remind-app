@@ -1,0 +1,41 @@
+{
+  "name": "@remind/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "ios": "expo start --ios",
+    "web": "expo start --web",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@expo/ui": "~58.1.2",
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "@remind/shared": "*",
+    "@shopify/flash-list": "~2.3.2",
+    "@supabase/supabase-js": "2.49.4",
+    "expo": "58.1.3",
+    "expo-dev-client": "~58.0.23",
+    "expo-haptics": "~58.0.8",
+    "expo-linking": "~58.0.17",
+    "expo-notifications": "~58.1.11",
+    "expo-router": "~58.1.0",
+    "expo-speech-recognition": "^2.1.0",
+    "react": "19.3.1",
+    "react-dom": "^19.3.1",
+    "react-native": "0.88.2",
+    "react-native-gesture-handler": "~3.3.0",
+    "react-native-reanimated": "4.7.1",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.31.0",
+    "react-native-web": "~0.21.4",
+    "react-native-worklets": "0.13.0"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.26.0",
+    "@types/react": "19.3.3",
+    "typescript": "5.8.2"
+  }
+}

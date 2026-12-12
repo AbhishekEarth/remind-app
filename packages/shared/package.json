@@ -1,0 +1,17 @@
+{
+  "name": "@remind/shared",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "chrono-node": "2.7.7",
+    "zod": "3.24.2"
+  },
+  "devDependencies": {
+    "typescript": "5.8.2"
+  }
+}

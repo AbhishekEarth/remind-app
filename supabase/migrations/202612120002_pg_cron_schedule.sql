@@ -1,0 +1,18 @@
+-- Optional pg_cron schedule to invoke dispatch-reminders every minute (Supabase Free Tier compatible)
+-- Enable pg_cron and pg_net in Supabase Dashboard -> Database -> Extensions before running.
+-- Replace <PROJECT_REF> and <SERVICE_ROLE_OR_EDGE_SECRET> when deploying to your Supabase project.
+
+-- select cron.schedule(
+--   'dispatch-reminders-every-minute',
+--   '* * * * *',
+--   $$
+--   select net.http_post(
+--     url := 'https://<PROJECT_REF>.supabase.co/functions/v1/dispatch-reminders',
+--     headers := jsonb_build_object(
+--       'Content-Type', 'application/json',
+--       'Authorization', 'Bearer <SERVICE_ROLE_OR_EDGE_SECRET>'
+--     ),
+--     body := '{}'::jsonb
+--   );
+--   $$
+-- );

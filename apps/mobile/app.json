@@ -1,0 +1,65 @@
+{
+  "expo": {
+    "name": "Remind",
+    "slug": "remind-app",
+    "version": "0.1.0",
+    "scheme": "remind",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "android": {
+      "package": "com.remind.app",
+      "edgeToEdgeEnabled": true,
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.VIBRATE"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "data": [
+            {
+              "scheme": "remind",
+              "host": "capture"
+            }
+          ],
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ]
+        }
+      ]
+    },
+    "ios": {
+      "bundleIdentifier": "com.remind.app",
+      "supportsTablet": true,
+      "infoPlist": {
+        "CADisableMinimumFrameDurationOnPhone": true,
+        "NSMicrophoneUsageDescription": "Speak reminders instantly with one press.",
+        "NSSpeechRecognitionUsageDescription": "Convert spoken reminders into scheduled tasks."
+      }
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-notifications",
+        {
+          "color": "#2563EB"
+        }
+      ],
+      "expo-speech-recognition"
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "4bd46b0f-4265-416b-b8a0-b6816fe66640"
+      }
+    },
+    "owner": "harshitabhishek"
+  }
+}

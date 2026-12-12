@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+.next/
+dist/
+android/
+ios/
+.env
+.env.local
+*.tsbuildinfo

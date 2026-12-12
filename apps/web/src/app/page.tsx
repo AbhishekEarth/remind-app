@@ -1,0 +1,569 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  spring,
+  transition as motionTransition,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
+import { AnimateIcon } from '@animate-ui/react/icons';
+import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number';
+import { MorphingText } from '@animate-ui/react/primitives/texts/morphing';
+import { Drawer } from '@animate-ui/react/primitives/base-ui/drawer';
+import { toast } from 'sonner';
+import {
+  computeNextCheckinAt,
+  getChronologicalBucket,
+  parseReminderInput,
+  type ChronologicalBucket,
+  type Reminder,
+} from '@remind/shared';
+import { Mic } from '@/components/animate-ui/icons/mic';
+import { Check } from '@/components/animate-ui/icons/check';
+import {
+  RippleButton,
+  RippleButtonRipples,
+} from '@/components/animate-ui/components/buttons/ripple';
+import { LiquidButton } from '@/components/animate-ui/buttons/liquid';
+import { PulsatingButton } from '@/components/ui/pulsating-button';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  fetchRemoteReminders,
+  subscribeToReminders,
+  updateRemoteReminderStatus,
+  upsertRemoteReminder,
+} from '@/lib/sync';
+
+const STORAGE_KEY = 'remind.web.tasks.v1';
+
+const BUCKET_ACCENTS: Record<ChronologicalBucket, string> = {
+  OVERDUE: 'bg-red-500',
+  TODAY: 'bg-amber-500',
+  TOMORROW: 'bg-blue-500',
+  LATER: 'bg-violet-500',
+};
+
+const dayTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  weekday: 'short',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
+export default function UtilityAppPage() {
+  const [reminders, setReminders] = useState<Reminder[]>([]);
+  const [draft, setDraft] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const moveTransition = useTempoTransition(spring.reflow);
+  const fadeTransition = useTempoTransition(motionTransition.fade);
+
+  const loadLocal = useCallback(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setReminders(parsed);
+      }
+    } catch {
+      // Ignore corrupt local state
+    }
+  }, []);
+
+  const persistLocal = useCallback((next: Reminder[]) => {
+    setReminders(next);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const syncFromCloud = useCallback(
+    async (uid: string) => {
+      const remote = await fetchRemoteReminders(uid);
+      persistLocal(remote);
+    },
+    [persistLocal]
+  );
+
+  useEffect(() => {
+    loadLocal();
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker.register('/sw.js');
+    }
+    if (!supabase) return;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      const user = data.session?.user ?? null;
+      setUserId(user?.id ?? null);
+      setUserEmail(user?.email ?? null);
+      if (user?.id) void syncFromCloud(user.id);
+    });
+
+    const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user ?? null;
+      setUserId(user?.id ?? null);
+      setUserEmail(user?.email ?? null);
+      if (user?.id) void syncFromCloud(user.id);
+    });
+
+    return () => {
+      authSub.subscription.unsubscribe();
+    };
+  }, [loadLocal, syncFromCloud]);
+
+  useEffect(() => {
+    if (!userId) return;
+    return subscribeToReminders(userId, () => {
+      void syncFromCloud(userId);
+    });
+  }, [syncFromCloud, userId]);
+
+  const addFromInput = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+
+      const now = new Date();
+      const parsed = parseReminderInput(text, now);
+      const nextCheckin = computeNextCheckinAt(parsed.due_at, [120, 30, 5], now);
+      const isoNow = now.toISOString();
+
+      const item: Reminder = {
+        id: crypto.randomUUID(),
+        user_id: userId ?? 'local-user',
+        title: parsed.title,
+        raw_transcript: text,
+        category: parsed.category,
+        urgency_tier: parsed.urgency_tier,
+        status: 'scheduled',
+        due_at: parsed.due_at.toISOString(),
+        iana_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        next_checkin_at: nextCheckin.toISOString(),
+        escalation_count: 0,
+        max_escalations: 3,
+        completed_at: null,
+        created_at: isoNow,
+        updated_at: isoNow,
+      };
+
+      persistLocal([item, ...reminders]);
+      setDraft('');
+      toast.success(`Scheduled: ${item.title}`);
+
+      if (userId) {
+        await upsertRemoteReminder(item);
+      }
+    },
+    [persistLocal, reminders, userId]
+  );
+
+  const toggleVoiceCapture = useCallback(() => {
+    const SpeechRecognition =
+      (
+        window as unknown as {
+          SpeechRecognition?: new () => any;
+          webkitSpeechRecognition?: new () => any;
+        }
+      ).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => any })
+        .webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      toast.error('Web Speech API not supported in this browser — type below instead.');
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.onstart = () => setIsListening(true);
+    recognition.onend = () => setIsListening(false);
+    recognition.onresult = (event: any) => {
+      const transcript = event.results?.[0]?.[0]?.transcript;
+      if (transcript) {
+        setDraft(transcript);
+        if (event.results[0].isFinal) {
+          void addFromInput(transcript);
+        }
+      }
+    };
+    recognition.start();
+  }, [addFromInput]);
+
+  const markDone = useCallback(
+    async (id: string) => {
+      const nowIso = new Date().toISOString();
+      const next = reminders.map((r) =>
+        r.id === id ? { ...r, status: 'completed' as const, completed_at: nowIso } : r
+      );
+      persistLocal(next);
+      setSelectedId(null);
+      toast('Marked done');
+
+      if (userId) {
+        await updateRemoteReminderStatus(id, {
+          status: 'completed',
+          completed_at: nowIso,
+          updated_at: nowIso,
+        });
+      }
+    },
+    [persistLocal, reminders, userId]
+  );
+
+  const snoozeReminder = useCallback(
+    async (id: string, minutes: number) => {
+      const targetIso = new Date(Date.now() + minutes * 60 * 1000).toISOString();
+      const nowIso = new Date().toISOString();
+      const next = reminders.map((r) =>
+        r.id === id
+          ? {
+              ...r,
+              status: 'snoozed' as const,
+              due_at: targetIso,
+              next_checkin_at: targetIso,
+              updated_at: nowIso,
+            }
+          : r
+      );
+      persistLocal(next);
+      setSelectedId(null);
+      toast(`Snoozed +${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}`);
+
+      if (userId) {
+        await updateRemoteReminderStatus(id, {
+          status: 'snoozed',
+          due_at: targetIso,
+          next_checkin_at: targetIso,
+          updated_at: nowIso,
+        });
+      }
+    },
+    [persistLocal, reminders, userId]
+  );
+
+  const handleAuthSubmit = useCallback(
+    async (mode: 'signin' | 'signup') => {
+      if (!supabase || !authEmail.trim() || !authPassword) return;
+      setAuthBusy(true);
+      try {
+        const result =
+          mode === 'signin'
+            ? await supabase.auth.signInWithPassword({
+                email: authEmail.trim(),
+                password: authPassword,
+              })
+            : await supabase.auth.signUp({
+                email: authEmail.trim(),
+                password: authPassword,
+              });
+
+        if (result.error) {
+          toast.error(result.error.message);
+        } else {
+          toast.success(
+            mode === 'signin'
+              ? 'Synced across devices'
+              : 'Account created — check email if confirmation is enabled'
+          );
+          setAuthOpen(false);
+        }
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [authEmail, authPassword]
+  );
+
+  const activeReminders = useMemo(
+    () =>
+      reminders
+        .filter((r) => r.status !== 'completed')
+        .sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime()),
+    [reminders]
+  );
+
+  const liveParsed = useMemo(() => (draft.trim() ? parseReminderInput(draft) : null), [draft]);
+  const selectedReminder = useMemo(
+    () => activeReminders.find((r) => r.id === selectedId) ?? null,
+    [activeReminders, selectedId]
+  );
+
+  return (
+    <main className="mx-auto flex min-h-[100dvh] max-w-xl flex-col px-4 py-6">
+      <header className="flex items-center justify-between pb-6">
+        <div className="flex items-baseline gap-3">
+          <h1 className="text-2xl font-bold tracking-tight">Remind</h1>
+          <span className="inline-flex items-center gap-1 text-sm text-[var(--muted)] tabular-nums">
+            <SlidingNumber number={activeReminders.length} /> active
+          </span>
+        </div>
+
+        {isSupabaseConfigured ? (
+          <LiquidButton
+            onClick={() => setAuthOpen(true)}
+            className="h-8 rounded-full px-3 text-xs font-medium [--liquid-button-background-color:var(--surface)] [--liquid-button-color:var(--accent)]"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${userId ? 'bg-emerald-500' : 'bg-amber-500'}`}
+            />
+            {userEmail ? userEmail.split('@')[0] : 'Sync'}
+          </LiquidButton>
+        ) : null}
+      </header>
+
+      <section className="flex flex-col items-center gap-4 pb-8">
+        {isListening ? (
+          <PulsatingButton
+            type="button"
+            variant="ripple"
+            pulseColor="rgba(37, 99, 235, 0.55)"
+            distance="18px"
+            onClick={toggleVoiceCapture}
+            className="h-40 w-40 rounded-full bg-[var(--accent)] text-white shadow-none"
+          >
+            <span className="flex flex-col items-center gap-2">
+              <AnimateIcon animate="wiggle" loop>
+                <Mic size={28} />
+              </AnimateIcon>
+              <MorphingText text="Listening..." className="text-sm font-semibold" />
+            </span>
+          </PulsatingButton>
+        ) : (
+          <RippleButton
+            type="button"
+            onClick={toggleVoiceCapture}
+            className="h-40 w-40 rounded-full bg-[var(--fg)] text-[var(--bg)] hover:bg-[var(--fg)]/90"
+          >
+            <span className="flex flex-col items-center gap-2">
+              <AnimateIcon animateOnHover>
+                <Mic size={28} />
+              </AnimateIcon>
+              <MorphingText text="Tap to Speak" className="text-sm font-semibold" />
+            </span>
+            <RippleButtonRipples />
+          </RippleButton>
+        )}
+
+        <form
+          className="flex w-full items-center gap-2 rounded-2xl bg-[var(--surface)] px-4 py-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void addFromInput(draft);
+          }}
+        >
+          <input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Type a quiz, assignment, or errand..."
+            className="flex-1 bg-transparent py-2 text-base outline-none placeholder:text-[var(--muted)]"
+          />
+          {draft.trim() ? (
+            <LiquidButton
+              type="submit"
+              className="h-8 rounded-xl px-4 text-xs font-semibold text-[var(--fg)] [--liquid-button-background-color:var(--bg)] [--liquid-button-color:var(--accent)]"
+            >
+              Add
+            </LiquidButton>
+          ) : null}
+        </form>
+
+        {liveParsed ? (
+          <p className="w-full px-1 text-xs font-semibold text-[var(--accent)] capitalize">
+            {liveParsed.category} · {dayTimeFormatter.format(liveParsed.due_at)}
+          </p>
+        ) : null}
+      </section>
+
+      <section className="flex flex-1 flex-col gap-2">
+        <h2 className="px-1 text-xs font-semibold tracking-wider text-[var(--muted)] uppercase">
+          Up Next
+        </h2>
+        {activeReminders.length === 0 ? (
+          <p className="py-10 text-center text-sm text-[var(--muted)]">
+            Speak or type a reminder above. Syncs live between Android and Web.
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            <AnimatePresence mode="popLayout" initial={false}>
+              {activeReminders.map((item) => {
+                const bucket = getChronologicalBucket(item.due_at);
+                return (
+                  <motion.li
+                    key={item.id}
+                    layout="position"
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{
+                      opacity: 1,
+                      y: 0,
+                      transition: { ...moveTransition, opacity: fadeTransition },
+                    }}
+                    exit={{ opacity: 0, scale: 0.96, transition: fadeTransition }}
+                    transition={moveTransition}
+                    className="flex items-center overflow-hidden rounded-2xl bg-[var(--surface)] pr-4"
+                  >
+                    <span className={`w-1 self-stretch ${BUCKET_ACCENTS[bucket]}`} />
+                    <button
+                      type="button"
+                      onClick={() => void markDone(item.id)}
+                      aria-label={`Mark ${item.title} as done`}
+                      className="group mx-3 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-2 border-[var(--muted)] text-transparent transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      <AnimateIcon animateOnHover>
+                        <Check size={13} />
+                      </AnimateIcon>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(item.id)}
+                      className="min-w-0 flex-1 py-3 text-left"
+                    >
+                      <p className="truncate text-sm font-medium">{item.title}</p>
+                      <p className="text-xs text-[var(--muted)] capitalize">
+                        {item.category}
+                        {item.status === 'nudging' ? ' · Check-in' : ''}
+                      </p>
+                    </button>
+                    <span
+                      className={`ml-3 shrink-0 text-xs font-semibold tabular-nums ${
+                        bucket === 'OVERDUE' ? 'text-red-500' : 'text-[var(--muted)]'
+                      }`}
+                    >
+                      {dayTimeFormatter.format(new Date(item.due_at))}
+                    </span>
+                  </motion.li>
+                );
+              })}
+            </AnimatePresence>
+          </ul>
+        )}
+      </section>
+
+      {/* Quick-Snooze / Action Drawer via Animate UI Base UI Drawer */}
+      <Drawer.Root
+        open={selectedReminder !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedId(null);
+        }}
+      >
+        <Drawer.Portal>
+          <Drawer.Backdrop className="fixed inset-0 z-40 bg-black/40" />
+          <Drawer.Viewport className="fixed inset-x-0 bottom-0 z-50 flex justify-center p-4">
+            <Drawer.Popup className="w-full max-w-md rounded-3xl bg-[var(--bg)] p-5 shadow-2xl ring-1 ring-black/10 dark:ring-white/10">
+              <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 rounded-full bg-[var(--muted)]/40" />
+              <Drawer.Title className="text-base font-semibold">
+                {selectedReminder?.title ?? ''}
+              </Drawer.Title>
+              <Drawer.Description className="mt-1 text-xs text-[var(--muted)]">
+                Did you finish this, or push the check-in?
+              </Drawer.Description>
+              <div className="mt-4 grid grid-cols-2 gap-2">
+                <RippleButton
+                  onClick={() => selectedReminder && void markDone(selectedReminder.id)}
+                  className="col-span-2 bg-[var(--accent)] text-white"
+                >
+                  Mark Done
+                  <RippleButtonRipples />
+                </RippleButton>
+                <RippleButton
+                  variant="outline"
+                  onClick={() => selectedReminder && void snoozeReminder(selectedReminder.id, 15)}
+                >
+                  +15 min
+                  <RippleButtonRipples />
+                </RippleButton>
+                <RippleButton
+                  variant="outline"
+                  onClick={() => selectedReminder && void snoozeReminder(selectedReminder.id, 60)}
+                >
+                  +1 hour
+                  <RippleButtonRipples />
+                </RippleButton>
+              </div>
+            </Drawer.Popup>
+          </Drawer.Viewport>
+        </Drawer.Portal>
+      </Drawer.Root>
+
+      {/* Cross-Device Account Sync Drawer */}
+      <Drawer.Root open={authOpen} onOpenChange={setAuthOpen}>
+        <Drawer.Portal>
+          <Drawer.Backdrop className="fixed inset-0 z-40 bg-black/40" />
+          <Drawer.Viewport className="fixed inset-x-0 bottom-0 z-50 flex justify-center p-4">
+            <Drawer.Popup className="w-full max-w-md rounded-3xl bg-[var(--bg)] p-5 shadow-2xl ring-1 ring-black/10 dark:ring-white/10">
+              <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 rounded-full bg-[var(--muted)]/40" />
+              <Drawer.Title className="text-base font-semibold">
+                {userId ? 'Cross-Device Sync Active' : 'Connect Android & Laptop'}
+              </Drawer.Title>
+              <Drawer.Description className="mt-1 text-xs text-[var(--muted)]">
+                {userEmail
+                  ? `Signed in as ${userEmail}. Reminders sync live with your phone.`
+                  : 'Use the same email and password on Android and Web.'}
+              </Drawer.Description>
+              {userId ? (
+                <div className="mt-4 flex justify-end gap-2">
+                  <RippleButton
+                    variant="outline"
+                    onClick={() => {
+                      void supabase?.auth.signOut();
+                      setAuthOpen(false);
+                    }}
+                  >
+                    Sign Out
+                    <RippleButtonRipples />
+                  </RippleButton>
+                </div>
+              ) : (
+                <div className="mt-4 flex flex-col gap-3">
+                  <input
+                    type="email"
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="rounded-xl bg-[var(--surface)] px-3 py-2 text-base outline-none"
+                  />
+                  <input
+                    type="password"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="Password (6+ chars)"
+                    className="rounded-xl bg-[var(--surface)] px-3 py-2 text-base outline-none"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <RippleButton
+                      disabled={authBusy}
+                      onClick={() => void handleAuthSubmit('signin')}
+                      className="bg-[var(--accent)] text-white"
+                    >
+                      Sign In
+                      <RippleButtonRipples />
+                    </RippleButton>
+                    <RippleButton
+                      variant="outline"
+                      disabled={authBusy}
+                      onClick={() => void handleAuthSubmit('signup')}
+                    >
+                      Create Account
+                      <RippleButtonRipples />
+                    </RippleButton>
+                  </div>
+                </div>
+              )}
+            </Drawer.Popup>
+          </Drawer.Viewport>
+        </Drawer.Portal>
+      </Drawer.Root>
+    </main>
+  );
+}

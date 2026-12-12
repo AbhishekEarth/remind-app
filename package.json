@@ -1,0 +1,21 @@
+{
+  "name": "remind-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "overrides": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@types/react": "19.3.3",
+    "typescript": "5.8.2"
+  },
+  "scripts": {
+    "dev:mobile": "npm --workspace=apps/mobile run start",
+    "dev:android": "npm --workspace=apps/mobile run android",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "typecheck": "npm --workspaces --if-present run typecheck"
+  }
+}
