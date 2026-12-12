@@ -305,7 +305,7 @@ export default function UtilityAppPage() {
       <header className="flex items-center justify-between pb-6">
         <div className="flex items-baseline gap-3">
           <h1 className="text-2xl font-bold tracking-tight">Remind</h1>
-          <span className="inline-flex items-center gap-1 text-sm text-[var(--muted)] tabular-nums">
+          <span className="inline-flex items-center gap-1 text-sm text-[var(--muted-text)] tabular-nums">
             <SlidingNumber number={activeReminders.length} /> active
           </span>
         </div>
@@ -313,7 +313,7 @@ export default function UtilityAppPage() {
         {isSupabaseConfigured ? (
           <LiquidButton
             onClick={() => setAuthOpen(true)}
-            className="h-8 rounded-full px-3 text-xs font-medium [--liquid-button-background-color:var(--surface)] [--liquid-button-color:var(--accent)]"
+            className="h-8 rounded-full px-3 text-xs font-medium text-[var(--fg)] [--liquid-button-background-color:var(--surface)] [--liquid-button-color:var(--accent)]"
           >
             <span
               className={`h-2 w-2 rounded-full ${userId ? 'bg-emerald-500' : 'bg-amber-500'}`}
@@ -367,7 +367,7 @@ export default function UtilityAppPage() {
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder="Type a quiz, assignment, or errand..."
-            className="flex-1 bg-transparent py-2 text-base outline-none placeholder:text-[var(--muted)]"
+            className="flex-1 bg-transparent py-2 text-base outline-none placeholder:text-[var(--muted-text)]"
           />
           {draft.trim() ? (
             <LiquidButton
@@ -387,11 +387,11 @@ export default function UtilityAppPage() {
       </section>
 
       <section className="flex flex-1 flex-col gap-2">
-        <h2 className="px-1 text-xs font-semibold tracking-wider text-[var(--muted)] uppercase">
+        <h2 className="px-1 text-xs font-semibold tracking-wider text-[var(--muted-text)] uppercase">
           Up Next
         </h2>
         {activeReminders.length === 0 ? (
-          <p className="py-10 text-center text-sm text-[var(--muted)]">
+          <p className="py-10 text-center text-sm text-[var(--muted-text)]">
             Speak or type a reminder above. Syncs live between Android and Web.
           </p>
         ) : (
@@ -418,7 +418,7 @@ export default function UtilityAppPage() {
                       type="button"
                       onClick={() => void markDone(item.id)}
                       aria-label={`Mark ${item.title} as done`}
-                      className="group mx-3 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-2 border-[var(--muted)] text-transparent transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      className="group mx-3 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-2 border-[var(--muted-text)] text-transparent transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                     >
                       <AnimateIcon animateOnHover>
                         <Check size={13} />
@@ -430,14 +430,14 @@ export default function UtilityAppPage() {
                       className="min-w-0 flex-1 py-3 text-left"
                     >
                       <p className="truncate text-sm font-medium">{item.title}</p>
-                      <p className="text-xs text-[var(--muted)] capitalize">
+                      <p className="text-xs text-[var(--muted-text)] capitalize">
                         {item.category}
                         {item.status === 'nudging' ? ' · Check-in' : ''}
                       </p>
                     </button>
                     <span
                       className={`ml-3 shrink-0 text-xs font-semibold tabular-nums ${
-                        bucket === 'OVERDUE' ? 'text-red-500' : 'text-[var(--muted)]'
+                        bucket === 'OVERDUE' ? 'text-red-500' : 'text-[var(--muted-text)]'
                       }`}
                     >
                       {dayTimeFormatter.format(new Date(item.due_at))}
@@ -461,11 +461,11 @@ export default function UtilityAppPage() {
           <Drawer.Backdrop className="fixed inset-0 z-40 bg-black/40" />
           <Drawer.Viewport className="fixed inset-x-0 bottom-0 z-50 flex justify-center p-4">
             <Drawer.Popup className="w-full max-w-md rounded-3xl bg-[var(--bg)] p-5 shadow-2xl ring-1 ring-black/10 dark:ring-white/10">
-              <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 rounded-full bg-[var(--muted)]/40" />
+              <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 rounded-full bg-[var(--muted-text)]/40" />
               <Drawer.Title className="text-base font-semibold">
                 {selectedReminder?.title ?? ''}
               </Drawer.Title>
-              <Drawer.Description className="mt-1 text-xs text-[var(--muted)]">
+              <Drawer.Description className="mt-1 text-xs text-[var(--muted-text)]">
                 Did you finish this, or push the check-in?
               </Drawer.Description>
               <div className="mt-4 grid grid-cols-2 gap-2">
@@ -502,11 +502,11 @@ export default function UtilityAppPage() {
           <Drawer.Backdrop className="fixed inset-0 z-40 bg-black/40" />
           <Drawer.Viewport className="fixed inset-x-0 bottom-0 z-50 flex justify-center p-4">
             <Drawer.Popup className="w-full max-w-md rounded-3xl bg-[var(--bg)] p-5 shadow-2xl ring-1 ring-black/10 dark:ring-white/10">
-              <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 rounded-full bg-[var(--muted)]/40" />
+              <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 rounded-full bg-[var(--muted-text)]/40" />
               <Drawer.Title className="text-base font-semibold">
                 {userId ? 'Cross-Device Sync Active' : 'Connect Android & Laptop'}
               </Drawer.Title>
-              <Drawer.Description className="mt-1 text-xs text-[var(--muted)]">
+              <Drawer.Description className="mt-1 text-xs text-[var(--muted-text)]">
                 {userEmail
                   ? `Signed in as ${userEmail}. Reminders sync live with your phone.`
                   : 'Use the same email and password on Android and Web.'}
