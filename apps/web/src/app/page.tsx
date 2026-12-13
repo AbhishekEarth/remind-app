@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   spring,
@@ -16,6 +16,7 @@ import {
   createReminderRecord,
   getChronologicalBucket,
   parseReminderInput,
+  selectBestSpeechTranscript,
   type ChronologicalBucket,
   type Reminder,
 } from '@remind/shared';
@@ -29,13 +30,45 @@ import { LiquidButton } from '@/components/animate-ui/buttons/liquid';
 import { PulsatingButton } from '@/components/ui/pulsating-button';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
-  fetchRemoteReminders,
   subscribeToReminders,
+  syncRemindersBidirectional,
   updateRemoteReminderStatus,
   upsertRemoteReminder,
 } from '@/lib/sync';
 
 const STORAGE_KEY = 'remind.web.tasks.v1';
+const PENDING_SYNC_KEY = 'remind.web.pending_sync.v1';
+
+function readPendingWebIds(): string[] {
+  try {
+    const raw = localStorage.getItem(PENDING_SYNC_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingWebIds(ids: string[]): void {
+  try {
+    localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function queuePendingWebId(id: string): void {
+  const existing = readPendingWebIds();
+  if (!existing.includes(id)) {
+    writePendingWebIds([...existing, id]);
+  }
+}
+
+function clearPendingWebIds(syncedIds: string[]): void {
+  if (syncedIds.length === 0) return;
+  const doneSet = new Set(syncedIds);
+  writePendingWebIds(readPendingWebIds().filter((id) => !doneSet.has(id)));
+}
 
 const BUCKET_ACCENTS: Record<ChronologicalBucket, string> = {
   OVERDUE: 'bg-red-500',
@@ -52,14 +85,20 @@ const dayTimeFormatter = new Intl.DateTimeFormat(undefined, {
 
 export default function UtilityAppPage() {
   const [reminders, setReminders] = useState<Reminder[]>([]);
+  const remindersRef = useRef<Reminder[]>([]);
   const [draft, setDraft] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState<string | null>(null);
 
   const [authOpen, setAuthOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<'password' | 'otp'>('password');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpRequested, setOtpRequested] = useState(false);
+  const [showResendConfirm, setShowResendConfirm] = useState(false);
+  const [authMessage, setAuthMessage] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -72,7 +111,10 @@ export default function UtilityAppPage() {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) setReminders(parsed);
+        if (Array.isArray(parsed)) {
+          remindersRef.current = parsed;
+          setReminders(parsed);
+        }
       }
     } catch {
       // Ignore corrupt local state
@@ -80,6 +122,7 @@ export default function UtilityAppPage() {
   }, []);
 
   const persistLocal = useCallback((next: Reminder[]) => {
+    remindersRef.current = next;
     setReminders(next);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -90,8 +133,14 @@ export default function UtilityAppPage() {
 
   const syncFromCloud = useCallback(
     async (uid: string) => {
-      const remote = await fetchRemoteReminders(uid);
-      persistLocal(remote);
+      const pendingIds = readPendingWebIds();
+      const res = await syncRemindersBidirectional(uid, remindersRef.current, pendingIds);
+      if (res.syncedIds.length > 0) {
+        clearPendingWebIds(res.syncedIds);
+      }
+      if (res.reminders) {
+        persistLocal(res.reminders);
+      }
     },
     [persistLocal]
   );
@@ -124,9 +173,15 @@ export default function UtilityAppPage() {
 
   useEffect(() => {
     if (!userId) return;
-    return subscribeToReminders(userId, () => {
+    const unsub = subscribeToReminders(userId, () => {
       void syncFromCloud(userId);
     });
+    const onOnline = () => void syncFromCloud(userId);
+    window.addEventListener('online', onOnline);
+    return () => {
+      unsub();
+      window.removeEventListener('online', onOnline);
+    };
   }, [syncFromCloud, userId]);
 
   const addFromInput = useCallback(
@@ -136,15 +191,17 @@ export default function UtilityAppPage() {
 
       const item = createReminderRecord(text, userId ?? 'local-user');
 
-      persistLocal([item, ...reminders]);
+      persistLocal([item, ...remindersRef.current]);
+      queuePendingWebId(item.id);
       setDraft('');
       toast.success(`Scheduled: ${item.title}`);
 
       if (userId) {
-        await upsertRemoteReminder(item);
+        const ok = await upsertRemoteReminder(item);
+        if (ok) clearPendingWebIds([item.id]);
       }
     },
-    [persistLocal, reminders, userId]
+    [persistLocal, userId]
   );
 
   const toggleVoiceCapture = useCallback(() => {
@@ -164,16 +221,23 @@ export default function UtilityAppPage() {
     }
 
     const recognition = new SpeechRecognition();
-    recognition.lang = 'en-US';
+    recognition.lang = navigator.language?.startsWith('en') ? navigator.language : 'en-US';
     recognition.interimResults = true;
+    recognition.maxAlternatives = 3;
     recognition.onstart = () => setIsListening(true);
     recognition.onend = () => setIsListening(false);
     recognition.onresult = (event: any) => {
-      const transcript = event.results?.[0]?.[0]?.transcript;
-      if (transcript) {
-        setDraft(transcript);
-        if (event.results[0].isFinal) {
-          void addFromInput(transcript);
+      const firstResult = event.results?.[0];
+      if (!firstResult) return;
+      const alts: { transcript: string; confidence?: number }[] = [];
+      for (let i = 0; i < firstResult.length; i += 1) {
+        alts.push(firstResult[i]);
+      }
+      const best = selectBestSpeechTranscript(alts);
+      if (best) {
+        setDraft(best);
+        if (firstResult.isFinal) {
+          void addFromInput(best);
         }
       }
     };
@@ -183,29 +247,33 @@ export default function UtilityAppPage() {
   const markDone = useCallback(
     async (id: string) => {
       const nowIso = new Date().toISOString();
-      const next = reminders.map((r) =>
-        r.id === id ? { ...r, status: 'completed' as const, completed_at: nowIso } : r
+      const next = remindersRef.current.map((r) =>
+        r.id === id
+          ? { ...r, status: 'completed' as const, completed_at: nowIso, updated_at: nowIso }
+          : r
       );
       persistLocal(next);
+      queuePendingWebId(id);
       setSelectedId(null);
       toast('Marked done');
 
       if (userId) {
-        await updateRemoteReminderStatus(id, {
+        const ok = await updateRemoteReminderStatus(id, {
           status: 'completed',
           completed_at: nowIso,
           updated_at: nowIso,
         });
+        if (ok) clearPendingWebIds([id]);
       }
     },
-    [persistLocal, reminders, userId]
+    [persistLocal, userId]
   );
 
   const snoozeReminder = useCallback(
     async (id: string, minutes: number) => {
       const targetIso = new Date(Date.now() + minutes * 60 * 1000).toISOString();
       const nowIso = new Date().toISOString();
-      const next = reminders.map((r) =>
+      const next = remindersRef.current.map((r) =>
         r.id === id
           ? {
               ...r,
@@ -217,25 +285,32 @@ export default function UtilityAppPage() {
           : r
       );
       persistLocal(next);
+      queuePendingWebId(id);
       setSelectedId(null);
       toast(`Snoozed +${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}`);
 
       if (userId) {
-        await updateRemoteReminderStatus(id, {
+        const ok = await updateRemoteReminderStatus(id, {
           status: 'snoozed',
           due_at: targetIso,
           next_checkin_at: targetIso,
           updated_at: nowIso,
         });
+        if (ok) clearPendingWebIds([id]);
       }
     },
-    [persistLocal, reminders, userId]
+    [persistLocal, userId]
   );
 
   const handleAuthSubmit = useCallback(
     async (mode: 'signin' | 'signup') => {
-      if (!supabase || !authEmail.trim() || !authPassword) return;
+      if (!supabase || !authEmail.trim() || authPassword.length < 6) {
+        setAuthMessage('Enter a valid email and 6+ character password.');
+        return;
+      }
       setAuthBusy(true);
+      setShowResendConfirm(false);
+      setAuthMessage(null);
       try {
         const result =
           mode === 'signin'
@@ -249,21 +324,91 @@ export default function UtilityAppPage() {
               });
 
         if (result.error) {
+          const unconfirmed = /confirm/i.test(result.error.message);
+          setShowResendConfirm(unconfirmed);
+          setAuthMessage(result.error.message);
           toast.error(result.error.message);
-        } else {
-          toast.success(
-            mode === 'signin'
-              ? 'Synced across devices'
-              : 'Account created — check email if confirmation is enabled'
-          );
-          setAuthOpen(false);
+          return;
         }
+
+        if (mode === 'signup' && !result.data.session) {
+          setShowResendConfirm(true);
+          setAuthMessage(
+            `Confirmation needed for ${authEmail.trim()}. Check your inbox (or disable Confirm Email in Supabase Auth), then tap Sign In.`
+          );
+          return;
+        }
+
+        toast.success('Synced across devices');
+        setAuthMessage(null);
+        setAuthOpen(false);
       } finally {
         setAuthBusy(false);
       }
     },
     [authEmail, authPassword]
   );
+
+  const handleWebOtpSend = useCallback(async () => {
+    if (!supabase || !authEmail.trim()) {
+      setAuthMessage('Enter your email address first.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.signInWithOtp({ email: authEmail.trim() });
+      if (error) {
+        setAuthMessage(error.message);
+        toast.error(error.message);
+      } else {
+        setOtpRequested(true);
+        setAuthMessage(`Sent a code/link to ${authEmail.trim()}.`);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [authEmail]);
+
+  const handleWebOtpVerify = useCallback(async () => {
+    if (!supabase || !authEmail.trim() || otpCode.trim().length < 6) {
+      setAuthMessage('Enter the 6-digit code from your email.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.verifyOtp({
+        email: authEmail.trim(),
+        token: otpCode.trim(),
+        type: 'email',
+      });
+      if (error) {
+        setAuthMessage(error.message);
+      } else {
+        setOtpRequested(false);
+        setOtpCode('');
+        setAuthMessage(null);
+        setAuthOpen(false);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [authEmail, otpCode]);
+
+  const handleWebResendConfirm = useCallback(async () => {
+    if (!supabase || !authEmail.trim()) return;
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: authEmail.trim(),
+      });
+      setAuthMessage(
+        error ? error.message : `Confirmation email re-sent to ${authEmail.trim()}.`
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [authEmail]);
 
   const activeReminders = useMemo(
     () =>
@@ -359,8 +504,10 @@ export default function UtilityAppPage() {
         </form>
 
         {liveParsed ? (
-          <p className="w-full px-1 text-xs font-semibold text-[var(--accent)] capitalize">
-            {liveParsed.category} · {dayTimeFormatter.format(liveParsed.due_at)}
+          <p className="w-full px-1 text-xs font-semibold text-[var(--accent)]">
+            {liveParsed.parsedTimeWasExplicit
+              ? `${liveParsed.title} · ${liveParsed.category} · ${dayTimeFormatter.format(liveParsed.due_at)}`
+              : `${liveParsed.title} · ${liveParsed.category} · +1h default (${dayTimeFormatter.format(liveParsed.due_at)})`}
           </p>
         ) : null}
       </section>
@@ -494,6 +641,13 @@ export default function UtilityAppPage() {
                 <div className="mt-4 flex justify-end gap-2">
                   <RippleButton
                     variant="outline"
+                    onClick={() => void syncFromCloud(userId)}
+                  >
+                    Sync Now
+                    <RippleButtonRipples />
+                  </RippleButton>
+                  <RippleButton
+                    variant="outline"
                     onClick={() => {
                       void supabase?.auth.signOut();
                       setAuthOpen(false);
@@ -505,6 +659,36 @@ export default function UtilityAppPage() {
                 </div>
               ) : (
                 <div className="mt-4 flex flex-col gap-3">
+                  <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--surface)] p-1 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('password');
+                        setAuthMessage(null);
+                      }}
+                      className={`rounded-lg py-1.5 ${
+                        authMode === 'password'
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--muted-text)]'
+                      }`}
+                    >
+                      Password
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('otp');
+                        setAuthMessage(null);
+                      }}
+                      className={`rounded-lg py-1.5 ${
+                        authMode === 'otp'
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--muted-text)]'
+                      }`}
+                    >
+                      Email Code
+                    </button>
+                  </div>
                   <input
                     type="email"
                     value={authEmail}
@@ -512,31 +696,78 @@ export default function UtilityAppPage() {
                     placeholder="you@example.com"
                     className="rounded-xl bg-[var(--surface)] px-3 py-2 text-base outline-none"
                   />
-                  <input
-                    type="password"
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    placeholder="Password (6+ chars)"
-                    className="rounded-xl bg-[var(--surface)] px-3 py-2 text-base outline-none"
-                  />
-                  <div className="grid grid-cols-2 gap-2">
-                    <RippleButton
-                      disabled={authBusy}
-                      onClick={() => void handleAuthSubmit('signin')}
-                      className="bg-[var(--accent)] text-white"
-                    >
-                      Sign In
-                      <RippleButtonRipples />
-                    </RippleButton>
-                    <RippleButton
-                      variant="outline"
-                      disabled={authBusy}
-                      onClick={() => void handleAuthSubmit('signup')}
-                    >
-                      Create Account
-                      <RippleButtonRipples />
-                    </RippleButton>
-                  </div>
+                  {authMode === 'password' ? (
+                    <input
+                      type="password"
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder="Password (6+ chars)"
+                      className="rounded-xl bg-[var(--surface)] px-3 py-2 text-base outline-none"
+                    />
+                  ) : otpRequested ? (
+                    <input
+                      type="text"
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value)}
+                      placeholder="6-digit code from email"
+                      className="rounded-xl bg-[var(--surface)] px-3 py-2 text-base outline-none"
+                    />
+                  ) : null}
+                  {authMessage ? (
+                    <p className="text-xs text-amber-500">{authMessage}</p>
+                  ) : null}
+                  {authMode === 'password' ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <RippleButton
+                        disabled={authBusy}
+                        onClick={() => void handleAuthSubmit('signin')}
+                        className="bg-[var(--accent)] text-white"
+                      >
+                        Sign In
+                        <RippleButtonRipples />
+                      </RippleButton>
+                      <RippleButton
+                        variant="outline"
+                        disabled={authBusy}
+                        onClick={() => void handleAuthSubmit('signup')}
+                      >
+                        Create Account
+                        <RippleButtonRipples />
+                      </RippleButton>
+                      {showResendConfirm ? (
+                        <button
+                          type="button"
+                          disabled={authBusy}
+                          onClick={() => void handleWebResendConfirm()}
+                          className="col-span-2 pt-1 text-xs font-semibold text-[var(--accent)]"
+                        >
+                          Resend Confirmation Email
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      <RippleButton
+                        variant={otpRequested ? 'outline' : 'default'}
+                        disabled={authBusy}
+                        onClick={() => void handleWebOtpSend()}
+                        className={otpRequested ? '' : 'col-span-2 bg-[var(--accent)] text-white'}
+                      >
+                        {otpRequested ? 'Resend Code' : 'Send Login Code'}
+                        <RippleButtonRipples />
+                      </RippleButton>
+                      {otpRequested ? (
+                        <RippleButton
+                          disabled={authBusy}
+                          onClick={() => void handleWebOtpVerify()}
+                          className="bg-[var(--accent)] text-white"
+                        >
+                          Verify Code
+                          <RippleButtonRipples />
+                        </RippleButton>
+                      ) : null}
+                    </div>
+                  )}
                 </div>
               )}
             </Drawer.Popup>

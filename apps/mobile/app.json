@@ -22,6 +22,10 @@
             {
               "scheme": "remind",
               "host": "capture"
+            },
+            {
+              "scheme": "remind",
+              "host": "auth-callback"
             }
           ],
           "category": [

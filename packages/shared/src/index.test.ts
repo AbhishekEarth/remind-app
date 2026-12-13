@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ReminderSchema,
+  computeCheckinMilestones,
   computeNextCheckinAt,
   createReminderRecord,
   createUuid,
   getChronologicalBucket,
+  mergeReminders,
   parseReminderInput,
+  selectBestSpeechTranscript,
 } from './index.ts';
 
 test('parses quiz category and critical urgency', () => {
@@ -26,6 +29,7 @@ test('honors mid-sentence self-correction for time', () => {
   assert.equal(parsed.category, 'assignment');
   assert.equal(parsed.due_at.getDay(), 4); // Thursday
   assert.equal(parsed.due_at.getHours(), 15);
+  assert.equal(parsed.title, 'Submit OS assignment');
 });
 
 test('groups chronological buckets accurately', () => {
@@ -50,4 +54,47 @@ test('creates valid UUID and reminder draft safely without global crypto', () =>
   const item = createReminderRecord('Pay electricity bill tomorrow 6pm', createUuid());
   const parsed = ReminderSchema.parse(item);
   assert.equal(parsed.category, 'errand');
+});
+
+test('disambiguates bare PM hours, morning default, and end-of-day phrases', () => {
+  const lateNight = new Date('2026-12-13T22:30:00');
+  const bareFive = parseReminderInput('OS quiz at 5', lateNight);
+  assert.equal(bareFive.due_at.getHours(), 17);
+  assert.equal(bareFive.due_at.getDate(), 14);
+  assert.equal(bareFive.parsedTimeWasExplicit, true);
+
+  const morningViva = parseReminderInput('Hey remind me to prepare viva tomorrow morning', lateNight);
+  assert.equal(morningViva.due_at.getHours(), 9);
+  assert.equal(morningViva.title.toLowerCase(), 'prepare viva');
+
+  const morningNow = new Date('2026-12-13T10:00:00');
+  const eodRent = parseReminderInput('Pay rent end of day', morningNow);
+  assert.equal(eodRent.due_at.getHours(), 18);
+  assert.equal(eodRent.title, 'Pay rent');
+});
+
+test('selects speech alternative with clearest temporal match and builds milestones', () => {
+  const ref = new Date('2026-12-13T10:00:00');
+  const chosen = selectBestSpeechTranscript(
+    [
+      { transcript: 'quiz at', confidence: 0.72 },
+      { transcript: 'OS quiz tomorrow at 5pm', confidence: 0.7 },
+    ],
+    ref
+  );
+  assert.equal(chosen, 'OS quiz tomorrow at 5pm');
+
+  const milestones = computeCheckinMilestones(new Date('2026-12-13T15:00:00'), 'critical', ref);
+  assert.equal(milestones.length, 4);
+});
+
+test('merges local unsynced reminders cleanly without data loss', () => {
+  const uid = createUuid();
+  const localOnly = createReminderRecord('Offline errand tomorrow 4pm', 'local-user');
+  const remoteOnly = createReminderRecord('Laptop assignment tomorrow 6pm', uid);
+
+  const merged = mergeReminders([localOnly], [remoteOnly], [localOnly.id], uid);
+  assert.equal(merged.length, 2);
+  const promoted = merged.find((item) => item.id === localOnly.id);
+  assert.equal(promoted?.user_id, uid);
 });
