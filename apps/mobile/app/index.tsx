@@ -16,12 +16,12 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Linking from 'expo-linking';
 import * as Notifications from 'expo-notifications';
 import * as Haptics from 'expo-haptics';
-import { BottomSheet, Column, Button as ExpoButton, Text as ExpoText } from '@expo/ui';
 import {
   ExpoSpeechRecognitionModule,
   useSpeechRecognitionEvent,
 } from 'expo-speech-recognition';
 import {
+  applyReminderEdit,
   computeCheckinMilestones,
   getChronologicalBucket,
   parseReminderInput,
@@ -33,16 +33,20 @@ import { ReminderRow } from '../src/components/ReminderRow';
 import { VoiceListenButton } from '../src/components/VoiceListenButton';
 import {
   buildLocalReminder,
+  clearPendingDeleteIds,
   clearPendingSyncIds,
   loadLocalReminders,
   loadNotificationMap,
+  loadPendingDeleteIds,
   loadPendingSyncIds,
+  queuePendingDelete,
   queuePendingSync,
   saveLocalReminders,
   saveNotificationIds,
 } from '../src/lib/storage';
 import { isSupabaseConfigured, supabase } from '../src/lib/supabase';
 import {
+  deleteRemoteReminder,
   subscribeToReminders,
   syncRemindersBidirectional,
   updateRemoteReminderStatus,
@@ -166,6 +170,7 @@ export default function HomeScreen() {
   const [offerOfflineVoiceDownload, setOfferOfflineVoiceDownload] = useState(false);
   const retriedOfflineSpeechRef = useRef(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
 
   const [userId, setUserId] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState<string | null>(null);
@@ -191,8 +196,11 @@ export default function HomeScreen() {
   }, []);
 
   const refreshPendingCount = useCallback(async () => {
-    const list = await loadPendingSyncIds();
-    setPendingCount(list.length);
+    const [pending, deletes] = await Promise.all([
+      loadPendingSyncIds(),
+      loadPendingDeleteIds(),
+    ]);
+    setPendingCount(pending.length + deletes.length);
   }, []);
 
   const syncFromCloud = useCallback(
@@ -200,12 +208,23 @@ export default function HomeScreen() {
       if (syncingRef.current) return;
       syncingRef.current = true;
       try {
-        const pendingIds = await loadPendingSyncIds();
+        const [pendingIds, deletedIds] = await Promise.all([
+          loadPendingSyncIds(),
+          loadPendingDeleteIds(),
+        ]);
         const localCurrent = remindersRef.current;
-        const result = await syncRemindersBidirectional(uid, localCurrent, pendingIds);
+        const result = await syncRemindersBidirectional(
+          uid,
+          localCurrent,
+          pendingIds,
+          deletedIds
+        );
 
         if (result.syncedIds.length > 0) {
           await clearPendingSyncIds(result.syncedIds);
+        }
+        if (result.syncedDeleteIds.length > 0) {
+          await clearPendingDeleteIds(result.syncedDeleteIds);
         }
 
         if (result.reminders) {
@@ -403,11 +422,19 @@ export default function HomeScreen() {
   });
   useSpeechRecognitionEvent('result', (event) => {
     const bestTranscript = selectBestSpeechTranscript(event.results ?? []);
-    if (bestTranscript) {
+    if (!bestTranscript) return;
+    if (!event.isFinal) {
       setDraftText(bestTranscript);
-      if (event.isFinal) {
-        void addReminderFromText(bestTranscript);
-      }
+      return;
+    }
+
+    const parsed = parseReminderInput(bestTranscript);
+    if (parsed.parsedTimeWasExplicit) {
+      setDraftText(bestTranscript);
+      void addReminderFromText(bestTranscript);
+    } else {
+      setDraftText(parsed.title || bestTranscript);
+      setVoiceHint('Added to box — type a time (e.g. "tomorrow 10am") or tap Add.');
     }
   });
 
@@ -528,6 +555,54 @@ export default function HomeScreen() {
       }
     },
     [refreshPendingCount, selectedId, updateRemindersState, userId]
+  );
+
+  const handleSaveEdit = useCallback(async () => {
+    if (!selectedId) return;
+    const text = editDraft.trim();
+    if (!text) return;
+
+    let editedItem: Reminder | null = null;
+    const next = remindersRef.current.map((item) => {
+      if (item.id !== selectedId) return item;
+      editedItem = applyReminderEdit(item, text);
+      return editedItem;
+    });
+    if (!editedItem) return;
+
+    updateRemindersState(next);
+    await scheduleLocalCheckinMilestones(editedItem);
+    await queuePendingSync(selectedId);
+    await refreshPendingCount();
+    setSelectedId(null);
+
+    if (userId) {
+      const ok = await upsertRemoteReminder(editedItem);
+      if (ok) {
+        await clearPendingSyncIds([selectedId]);
+        await refreshPendingCount();
+      }
+    }
+  }, [editDraft, refreshPendingCount, selectedId, updateRemindersState, userId]);
+
+  const handleDeleteReminder = useCallback(
+    async (id: string) => {
+      const next = remindersRef.current.filter((item) => item.id !== id);
+      updateRemindersState(next);
+      await cancelReminderNotifications(id);
+      await queuePendingDelete(id);
+      await refreshPendingCount();
+      setSelectedId(null);
+
+      if (userId) {
+        const ok = await deleteRemoteReminder(id);
+        if (ok) {
+          await clearPendingDeleteIds([id]);
+          await refreshPendingCount();
+        }
+      }
+    },
+    [refreshPendingCount, updateRemindersState, userId]
   );
 
   const handlePasswordAuth = useCallback(
@@ -718,6 +793,10 @@ export default function HomeScreen() {
     [activeReminders, selectedId]
   );
 
+  useEffect(() => {
+    setEditDraft(selectedReminder?.title ?? '');
+  }, [selectedReminder?.id, selectedReminder?.title]);
+
   const bg = isDark ? '#0B0B0F' : '#FFFFFF';
   const inputBg = isDark ? '#16161C' : '#F1F5F9';
   const sheetBg = isDark ? '#13131A' : '#FFFFFF';
@@ -863,20 +942,87 @@ export default function HomeScreen() {
           />
         </View>
 
-        <BottomSheet
-          isPresented={selectedReminder !== null}
-          onDismiss={() => setSelectedId(null)}
+        <Modal
+          visible={selectedReminder !== null}
+          transparent
+          animationType="slide"
+          statusBarTranslucent
+          onRequestClose={() => setSelectedId(null)}
         >
-          <Column>
-            <ExpoText>{selectedReminder ? selectedReminder.title : ''}</ExpoText>
-            <ExpoButton onPress={() => selectedReminder && void handleComplete(selectedReminder.id)}>
-              Mark Done
-            </ExpoButton>
-            <ExpoButton onPress={() => void handleSnooze(null, 15)}>+15 min</ExpoButton>
-            <ExpoButton onPress={() => void handleSnooze(null, 60)}>+1 hour</ExpoButton>
-            <ExpoButton onPress={() => void handleSnooze(null, 24 * 60)}>Tomorrow</ExpoButton>
-          </Column>
-        </BottomSheet>
+          <View style={styles.modalRoot}>
+            <Pressable
+              style={styles.modalBackdrop}
+              onPress={() => setSelectedId(null)}
+            />
+            <KeyboardAvoidingView
+              behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+              style={[styles.authModalCard, { backgroundColor: sheetBg }]}
+            >
+              <View style={styles.modalHandle} />
+              <Text style={[styles.authTitle, { color: textColor }]} numberOfLines={2}>
+                {selectedReminder?.title ?? ''}
+              </Text>
+              <Text style={[styles.authSubtitle, { color: mutedColor }]}>
+                {selectedReminder
+                  ? `${selectedReminder.category} · ${dayTimeFormatter.format(new Date(selectedReminder.due_at))}`
+                  : ''}
+              </Text>
+
+              <View style={styles.editRow}>
+                <TextInput
+                  value={editDraft}
+                  onChangeText={setEditDraft}
+                  placeholder="Edit title or add time (e.g. tomorrow 10am)"
+                  placeholderTextColor={mutedColor}
+                  returnKeyType="done"
+                  onSubmitEditing={() => void handleSaveEdit()}
+                  style={[styles.authInput, { backgroundColor: inputBg, color: textColor, flex: 1 }]}
+                />
+                <Pressable
+                  onPress={() => void handleSaveEdit()}
+                  style={[styles.saveBtn]}
+                >
+                  <Text style={styles.authBtnTextLight}>Save</Text>
+                </Pressable>
+              </View>
+
+              <Pressable
+                onPress={() => selectedReminder && void handleComplete(selectedReminder.id)}
+                style={[styles.authBtn, { backgroundColor: '#2563EB' }]}
+              >
+                <Text style={styles.authBtnTextLight}>Mark Done</Text>
+              </Pressable>
+
+              <View style={styles.authRow}>
+                <Pressable
+                  onPress={() => void handleSnooze(null, 15)}
+                  style={[styles.authBtn, { backgroundColor: inputBg, flex: 1 }]}
+                >
+                  <Text style={[styles.authBtnText, { color: textColor }]}>+15 min</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleSnooze(null, 60)}
+                  style={[styles.authBtn, { backgroundColor: inputBg, flex: 1 }]}
+                >
+                  <Text style={[styles.authBtnText, { color: textColor }]}>+1 hour</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleSnooze(null, 24 * 60)}
+                  style={[styles.authBtn, { backgroundColor: inputBg, flex: 1 }]}
+                >
+                  <Text style={[styles.authBtnText, { color: textColor }]}>Tomorrow</Text>
+                </Pressable>
+              </View>
+
+              <Pressable
+                onPress={() => selectedReminder && void handleDeleteReminder(selectedReminder.id)}
+                style={styles.deleteBtn}
+              >
+                <Text style={styles.deleteBtnText}>Delete Reminder</Text>
+              </Pressable>
+            </KeyboardAvoidingView>
+          </View>
+        </Modal>
 
         <Modal
           visible={authSheetOpen}
@@ -1300,6 +1446,26 @@ const styles = StyleSheet.create({
   resendLinkText: {
     color: '#2563EB',
     fontSize: 13,
+    fontWeight: '600',
+  },
+  editRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  saveBtn: {
+    backgroundColor: '#2563EB',
+    borderRadius: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  deleteBtn: {
+    alignItems: 'center',
+    paddingVertical: 10,
+  },
+  deleteBtnText: {
+    color: '#EF4444',
+    fontSize: 14,
     fontWeight: '600',
   },
 });

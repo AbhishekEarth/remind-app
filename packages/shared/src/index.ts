@@ -53,7 +53,7 @@ export interface ParsedReminderDraft {
 const SELF_CORRECTION_MARKERS = /\b(?:actually|wait|no,?\s*make that|make that|or rather|instead|sorry|i mean)\b/gi;
 const LEADING_FILLER_RE =
   /^(?:(?:hey|ok(?:ay)?|please|can you|could you)\s+)*(?:(?:remind me(?:\s+(?:to|about|that))?|remember(?:\s+(?:to|that))?|don'?t forget(?:\s+(?:to|that))?|make sure(?:\s+(?:to|that))?|i\s+(?:need|have|got)\s+to|i\s+gotta|i\s+(?:have|got)\s+(?:a|an))\s+)+/i;
-const TRAILING_PREP_RE = /(?:\s*[,\-–—]+\s*|\s+\b(?:at|on|by|for|around|before|till|until|due|in)\b)+$/i;
+const TRAILING_PREP_RE = /(?:\s*[,\-–—]+\s*|\s+\b(?:at|on|by|for|around|before|till|until|due|in|of|to|the|a|an|with|about)\b)+$/i;
 
 function inferCategoryAndUrgency(text: string): {
   category: ReminderCategory;
@@ -274,16 +274,21 @@ export function mergeReminders(
   local: ReadonlyArray<Reminder>,
   remote: ReadonlyArray<Reminder>,
   dirtyIds: Iterable<string> = [],
-  userId?: string
+  userId?: string,
+  deletedIds: Iterable<string> = []
 ): Reminder[] {
   const dirty = new Set(dirtyIds);
+  const deleted = new Set(deletedIds);
   const byId = new Map<string, Reminder>();
 
   for (const item of remote) {
-    byId.set(item.id, item);
+    if (!deleted.has(item.id)) {
+      byId.set(item.id, item);
+    }
   }
 
   for (const item of local) {
+    if (deleted.has(item.id)) continue;
     const isLocalUnsynced = dirty.has(item.id) || item.user_id === 'local-user';
     const existing = byId.get(item.id);
     if (!existing) {
@@ -307,24 +312,40 @@ export function mergeReminders(
 
 export interface CloudSyncTransport {
   upsertRemoteReminder: (reminder: Reminder) => Promise<boolean>;
+  deleteRemoteReminder?: (id: string) => Promise<boolean>;
   fetchRemoteReminders: (
     userId: string
   ) => Promise<{ data: Reminder[] | null; error: string | null }>;
 }
 
 /**
- * Shared bidirectional sync orchestrator: flushes dirty offline tasks first,
+ * Shared bidirectional sync orchestrator: flushes dirty offline creates/edits/deletes first,
  * then fetches cloud state and merges safely without dropping offline work.
  */
 export async function runBidirectionalSync(
   userId: string,
   localReminders: ReadonlyArray<Reminder>,
   pendingIds: ReadonlyArray<string>,
-  transport: CloudSyncTransport
-): Promise<{ reminders: Reminder[] | null; syncedIds: string[]; error: string | null }> {
+  transport: CloudSyncTransport,
+  deletedIds: ReadonlyArray<string> = []
+): Promise<{
+  reminders: Reminder[] | null;
+  syncedIds: string[];
+  syncedDeleteIds: string[];
+  error: string | null;
+}> {
+  const syncedDeleteIds: string[] = [];
+  if (transport.deleteRemoteReminder) {
+    for (const delId of deletedIds) {
+      const ok = await transport.deleteRemoteReminder(delId);
+      if (ok) syncedDeleteIds.push(delId);
+    }
+  }
+
+  const deletedSet = new Set(deletedIds);
   const dirty = new Set(pendingIds);
   const candidates = localReminders.filter(
-    (item) => dirty.has(item.id) || item.user_id === 'local-user'
+    (item) => !deletedSet.has(item.id) && (dirty.has(item.id) || item.user_id === 'local-user')
   );
 
   const syncedIds: string[] = [];
@@ -336,14 +357,46 @@ export async function runBidirectionalSync(
 
   const remoteRes = await transport.fetchRemoteReminders(userId);
   if (remoteRes.error || !remoteRes.data) {
-    return { reminders: null, syncedIds, error: remoteRes.error ?? 'Unable to sync' };
+    return {
+      reminders: null,
+      syncedIds,
+      syncedDeleteIds,
+      error: remoteRes.error ?? 'Unable to sync',
+    };
   }
 
   const remainingDirty = pendingIds.filter((id) => !syncedIds.includes(id));
+  const remainingDeleted = deletedIds.filter((id) => !syncedDeleteIds.includes(id));
   return {
-    reminders: mergeReminders(localReminders, remoteRes.data, remainingDirty, userId),
+    reminders: mergeReminders(localReminders, remoteRes.data, remainingDirty, userId, remainingDeleted),
     syncedIds,
+    syncedDeleteIds,
     error: null,
+  };
+}
+
+/**
+ * Re-parses a user edit string onto an existing Reminder while keeping ID, owner, and original time if omitted.
+ */
+export function applyReminderEdit(
+  existing: Reminder,
+  editText: string,
+  now: Date = new Date()
+): Reminder {
+  const parsed = parseReminderInput(editText, now);
+  const dueAt = parsed.parsedTimeWasExplicit ? parsed.due_at : new Date(existing.due_at);
+  const nextCheckin = computeNextCheckinAt(dueAt, [120, 30, 5], now);
+
+  return {
+    ...existing,
+    title: parsed.title,
+    raw_transcript: editText.trim(),
+    category: parsed.category,
+    urgency_tier: parsed.urgency_tier,
+    due_at: dueAt.toISOString(),
+    next_checkin_at: nextCheckin.toISOString(),
+    status: dueAt.getTime() > now.getTime() ? 'scheduled' : existing.status,
+    updated_at: now.toISOString(),
   };
 }
 

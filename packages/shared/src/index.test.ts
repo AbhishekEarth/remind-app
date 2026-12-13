@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ReminderSchema,
+  applyReminderEdit,
   computeCheckinMilestones,
   computeNextCheckinAt,
   createReminderRecord,
@@ -97,4 +98,22 @@ test('merges local unsynced reminders cleanly without data loss', () => {
   assert.equal(merged.length, 2);
   const promoted = merged.find((item) => item.id === localOnly.id);
   assert.equal(promoted?.user_id, uid);
+
+  const afterDelete = mergeReminders(merged, [remoteOnly], [], uid, [remoteOnly.id]);
+  assert.equal(afterDelete.some((item) => item.id === remoteOnly.id), false);
+});
+
+test('strips clipped trailing words and supports re-parsed edits cleanly', () => {
+  const ref = new Date('2026-12-13T11:20:00');
+  const clipped = parseReminderInput(
+    'remind me that I have to complete my product launch video of',
+    ref
+  );
+  assert.equal(clipped.title, 'complete my product launch video');
+  assert.equal(clipped.parsedTimeWasExplicit, false);
+
+  const draft = createReminderRecord(clipped.title, 'local-user', ref);
+  const edited = applyReminderEdit(draft, 'complete my product launch video tomorrow 10am', ref);
+  assert.equal(edited.title, 'complete my product launch video');
+  assert.equal(new Date(edited.due_at).getHours(), 10);
 });

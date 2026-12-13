@@ -57,15 +57,29 @@ export async function updateRemoteReminderStatus(
   return !error;
 }
 
+export async function deleteRemoteReminder(id: string): Promise<boolean> {
+  if (!supabase) return false;
+  const { error } = await supabase.from('reminders').delete().eq('id', id);
+  return !error;
+}
+
 export function syncRemindersBidirectional(
   userId: string,
   localReminders: ReadonlyArray<Reminder>,
-  pendingIds: ReadonlyArray<string>
+  pendingIds: ReadonlyArray<string>,
+  deletedIds: ReadonlyArray<string> = []
 ) {
-  return runBidirectionalSync(userId, localReminders, pendingIds, {
-    upsertRemoteReminder,
-    fetchRemoteReminders,
-  });
+  return runBidirectionalSync(
+    userId,
+    localReminders,
+    pendingIds,
+    {
+      upsertRemoteReminder,
+      deleteRemoteReminder,
+      fetchRemoteReminders,
+    },
+    deletedIds
+  );
 }
 
 export function subscribeToReminders(userId: string, onSync: () => void): () => void {

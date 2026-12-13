@@ -13,6 +13,7 @@ import { MorphingText } from '@animate-ui/react/primitives/texts/morphing';
 import { Drawer } from '@animate-ui/react/primitives/base-ui/drawer';
 import { toast } from 'sonner';
 import {
+  applyReminderEdit,
   createReminderRecord,
   getChronologicalBucket,
   parseReminderInput,
@@ -30,6 +31,7 @@ import { LiquidButton } from '@/components/animate-ui/buttons/liquid';
 import { PulsatingButton } from '@/components/ui/pulsating-button';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
+  deleteRemoteReminder,
   subscribeToReminders,
   syncRemindersBidirectional,
   updateRemoteReminderStatus,
@@ -38,10 +40,11 @@ import {
 
 const STORAGE_KEY = 'remind.web.tasks.v1';
 const PENDING_SYNC_KEY = 'remind.web.pending_sync.v1';
+const PENDING_DELETE_KEY = 'remind.web.pending_delete.v1';
 
-function readPendingWebIds(): string[] {
+function readStoredIdList(key: string): string[] {
   try {
-    const raw = localStorage.getItem(PENDING_SYNC_KEY);
+    const raw = localStorage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
   } catch {
@@ -49,26 +52,29 @@ function readPendingWebIds(): string[] {
   }
 }
 
-function writePendingWebIds(ids: string[]): void {
+function writeStoredIdList(key: string, ids: string[]): void {
   try {
-    localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(ids));
+    localStorage.setItem(key, JSON.stringify(ids));
   } catch {
     // Ignore storage quota errors
   }
 }
 
-function queuePendingWebId(id: string): void {
-  const existing = readPendingWebIds();
+function queueStoredId(key: string, id: string): void {
+  const existing = readStoredIdList(key);
   if (!existing.includes(id)) {
-    writePendingWebIds([...existing, id]);
+    writeStoredIdList(key, [...existing, id]);
   }
 }
 
-function clearPendingWebIds(syncedIds: string[]): void {
-  if (syncedIds.length === 0) return;
-  const doneSet = new Set(syncedIds);
-  writePendingWebIds(readPendingWebIds().filter((id) => !doneSet.has(id)));
+function clearStoredIds(key: string, ids: string[]): void {
+  if (ids.length === 0) return;
+  const doneSet = new Set(ids);
+  writeStoredIdList(key, readStoredIdList(key).filter((id) => !doneSet.has(id)));
 }
+
+const queuePendingWebId = (id: string) => queueStoredId(PENDING_SYNC_KEY, id);
+const clearPendingWebIds = (ids: string[]) => clearStoredIds(PENDING_SYNC_KEY, ids);
 
 const BUCKET_ACCENTS: Record<ChronologicalBucket, string> = {
   OVERDUE: 'bg-red-500',
@@ -102,6 +108,7 @@ export default function UtilityAppPage() {
   const [authBusy, setAuthBusy] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
 
   const moveTransition = useTempoTransition(spring.reflow);
   const fadeTransition = useTempoTransition(motionTransition.fade);
@@ -133,10 +140,19 @@ export default function UtilityAppPage() {
 
   const syncFromCloud = useCallback(
     async (uid: string) => {
-      const pendingIds = readPendingWebIds();
-      const res = await syncRemindersBidirectional(uid, remindersRef.current, pendingIds);
+      const pendingIds = readStoredIdList(PENDING_SYNC_KEY);
+      const deletedIds = readStoredIdList(PENDING_DELETE_KEY);
+      const res = await syncRemindersBidirectional(
+        uid,
+        remindersRef.current,
+        pendingIds,
+        deletedIds
+      );
       if (res.syncedIds.length > 0) {
         clearPendingWebIds(res.syncedIds);
+      }
+      if (res.syncedDeleteIds.length > 0) {
+        clearStoredIds(PENDING_DELETE_KEY, res.syncedDeleteIds);
       }
       if (res.reminders) {
         persistLocal(res.reminders);
@@ -234,11 +250,19 @@ export default function UtilityAppPage() {
         alts.push(firstResult[i]);
       }
       const best = selectBestSpeechTranscript(alts);
-      if (best) {
+      if (!best) return;
+      if (!firstResult.isFinal) {
         setDraft(best);
-        if (firstResult.isFinal) {
-          void addFromInput(best);
-        }
+        return;
+      }
+
+      const parsed = parseReminderInput(best);
+      if (parsed.parsedTimeWasExplicit) {
+        setDraft(best);
+        void addFromInput(best);
+      } else {
+        setDraft(parsed.title || best);
+        toast('Added draft — type a time (e.g. tomorrow 10am) or click Add');
       }
     };
     recognition.start();
@@ -297,6 +321,43 @@ export default function UtilityAppPage() {
           updated_at: nowIso,
         });
         if (ok) clearPendingWebIds([id]);
+      }
+    },
+    [persistLocal, userId]
+  );
+
+  const saveEdit = useCallback(async () => {
+    if (!selectedId || !editDraft.trim()) return;
+    let edited: Reminder | null = null;
+    const next = remindersRef.current.map((r) => {
+      if (r.id !== selectedId) return r;
+      edited = applyReminderEdit(r, editDraft.trim());
+      return edited;
+    });
+    if (!edited) return;
+
+    persistLocal(next);
+    queuePendingWebId(selectedId);
+    setSelectedId(null);
+    toast.success('Updated reminder');
+
+    if (userId) {
+      const ok = await upsertRemoteReminder(edited);
+      if (ok) clearPendingWebIds([selectedId]);
+    }
+  }, [editDraft, persistLocal, selectedId, userId]);
+
+  const deleteReminder = useCallback(
+    async (id: string) => {
+      persistLocal(remindersRef.current.filter((r) => r.id !== id));
+      queueStoredId(PENDING_DELETE_KEY, id);
+      clearPendingWebIds([id]);
+      setSelectedId(null);
+      toast('Deleted reminder');
+
+      if (userId) {
+        const ok = await deleteRemoteReminder(id);
+        if (ok) clearStoredIds(PENDING_DELETE_KEY, [id]);
       }
     },
     [persistLocal, userId]
@@ -423,6 +484,10 @@ export default function UtilityAppPage() {
     () => activeReminders.find((r) => r.id === selectedId) ?? null,
     [activeReminders, selectedId]
   );
+
+  useEffect(() => {
+    setEditDraft(selectedReminder?.title ?? '');
+  }, [selectedReminder?.id, selectedReminder?.title]);
 
   return (
     <main className="mx-auto flex min-h-[100dvh] max-w-xl flex-col px-4 py-6">
@@ -592,8 +657,27 @@ export default function UtilityAppPage() {
                 {selectedReminder?.title ?? ''}
               </Drawer.Title>
               <Drawer.Description className="mt-1 text-xs text-[var(--muted-text)]">
-                Did you finish this, or push the check-in?
+                Edit, mark done, push the check-in, or delete.
               </Drawer.Description>
+              <div className="mt-3 flex gap-2">
+                <input
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void saveEdit();
+                  }}
+                  placeholder="Edit title or add time..."
+                  className="flex-1 rounded-xl bg-[var(--surface)] px-3 py-2 text-sm outline-none"
+                />
+                <RippleButton
+                  variant="outline"
+                  onClick={() => void saveEdit()}
+                  className="shrink-0"
+                >
+                  Save
+                  <RippleButtonRipples />
+                </RippleButton>
+              </div>
               <div className="mt-4 grid grid-cols-2 gap-2">
                 <RippleButton
                   onClick={() => selectedReminder && void markDone(selectedReminder.id)}
@@ -616,6 +700,13 @@ export default function UtilityAppPage() {
                   +1 hour
                   <RippleButtonRipples />
                 </RippleButton>
+                <button
+                  type="button"
+                  onClick={() => selectedReminder && void deleteReminder(selectedReminder.id)}
+                  className="col-span-2 pt-2 text-xs font-semibold text-red-500"
+                >
+                  Delete Reminder
+                </button>
               </div>
             </Drawer.Popup>
           </Drawer.Viewport>

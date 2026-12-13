@@ -3,6 +3,7 @@ import { createReminderRecord, type Reminder } from '@remind/shared';
 
 const STORAGE_KEY = 'remind.tasks.v1';
 const PENDING_SYNC_KEY = 'remind.pending_sync.v1';
+const PENDING_DELETE_KEY = 'remind.pending_delete.v1';
 const NOTIF_MAP_KEY = 'remind.notif_ids.v1';
 
 export async function loadLocalReminders(): Promise<Reminder[]> {
@@ -52,6 +53,40 @@ export async function clearPendingSyncIds(syncedIds: ReadonlyArray<string>): Pro
     const removeSet = new Set(syncedIds);
     const remaining = (await loadPendingSyncIds()).filter((id) => !removeSet.has(id));
     await AsyncStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(remaining));
+  } catch {
+    // Ignore storage cleanup error
+  }
+}
+
+export async function loadPendingDeleteIds(): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_DELETE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function queuePendingDelete(reminderId: string): Promise<void> {
+  try {
+    const list = await loadPendingDeleteIds();
+    if (!list.includes(reminderId)) {
+      list.push(reminderId);
+      await AsyncStorage.setItem(PENDING_DELETE_KEY, JSON.stringify(list));
+    }
+    await clearPendingSyncIds([reminderId]);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export async function clearPendingDeleteIds(deletedIds: ReadonlyArray<string>): Promise<void> {
+  if (deletedIds.length === 0) return;
+  try {
+    const removeSet = new Set(deletedIds);
+    const remaining = (await loadPendingDeleteIds()).filter((id) => !removeSet.has(id));
+    await AsyncStorage.setItem(PENDING_DELETE_KEY, JSON.stringify(remaining));
   } catch {
     // Ignore storage cleanup error
   }
