@@ -148,3 +148,50 @@ export function computeNextCheckinAt(
   }
   return dueAt;
 }
+
+/**
+ * Generates an RFC-4122 v4 UUID safely across Web, Node, and React Native Hermes.
+ */
+export function createUuid(): string {
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const rand = Math.floor(Math.random() * 16);
+    const val = ch === 'x' ? rand : (rand & 0x3) | 0x8;
+    return val.toString(16);
+  });
+}
+
+/**
+ * Builds a complete client-side Reminder draft from natural-language text or voice transcript.
+ */
+export function createReminderRecord(
+  inputText: string,
+  userId = 'local-user',
+  now: Date = new Date()
+): Reminder {
+  const parsed = parseReminderInput(inputText, now);
+  const nextCheckin = computeNextCheckinAt(parsed.due_at, [120, 30, 5], now);
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const isoNow = now.toISOString();
+
+  return {
+    id: createUuid(),
+    user_id: userId,
+    title: parsed.title,
+    raw_transcript: inputText,
+    category: parsed.category,
+    urgency_tier: parsed.urgency_tier,
+    status: 'scheduled',
+    due_at: parsed.due_at.toISOString(),
+    iana_timezone: tz,
+    next_checkin_at: nextCheckin.toISOString(),
+    escalation_count: 0,
+    max_escalations: 3,
+    completed_at: null,
+    created_at: isoNow,
+    updated_at: isoNow,
+  };
+}

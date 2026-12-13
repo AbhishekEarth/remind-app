@@ -13,7 +13,7 @@ import { MorphingText } from '@animate-ui/react/primitives/texts/morphing';
 import { Drawer } from '@animate-ui/react/primitives/base-ui/drawer';
 import { toast } from 'sonner';
 import {
-  computeNextCheckinAt,
+  createReminderRecord,
   getChronologicalBucket,
   parseReminderInput,
   type ChronologicalBucket,
@@ -134,28 +134,7 @@ export default function UtilityAppPage() {
       const text = rawText.trim();
       if (!text) return;
 
-      const now = new Date();
-      const parsed = parseReminderInput(text, now);
-      const nextCheckin = computeNextCheckinAt(parsed.due_at, [120, 30, 5], now);
-      const isoNow = now.toISOString();
-
-      const item: Reminder = {
-        id: crypto.randomUUID(),
-        user_id: userId ?? 'local-user',
-        title: parsed.title,
-        raw_transcript: text,
-        category: parsed.category,
-        urgency_tier: parsed.urgency_tier,
-        status: 'scheduled',
-        due_at: parsed.due_at.toISOString(),
-        iana_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-        next_checkin_at: nextCheckin.toISOString(),
-        escalation_count: 0,
-        max_escalations: 3,
-        completed_at: null,
-        created_at: isoNow,
-        updated_at: isoNow,
-      };
+      const item = createReminderRecord(text, userId ?? 'local-user');
 
       persistLocal([item, ...reminders]);
       setDraft('');

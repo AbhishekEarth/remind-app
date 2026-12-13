@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ReminderSchema,
   computeNextCheckinAt,
+  createReminderRecord,
+  createUuid,
   getChronologicalBucket,
   parseReminderInput,
 } from './index.ts';
@@ -38,4 +41,13 @@ test('picks next pre-deadline checkin inside lead window', () => {
   const dueSoon = new Date('2026-12-12T13:00:00Z'); // 60 min away -> should pick T-30m
   const next = computeNextCheckinAt(dueSoon, [120, 30, 5], now);
   assert.equal(next.toISOString(), '2026-12-12T12:30:00.000Z');
+});
+
+test('creates valid UUID and reminder draft safely without global crypto', () => {
+  const uuid = createUuid();
+  assert.match(uuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+
+  const item = createReminderRecord('Pay electricity bill tomorrow 6pm', createUuid());
+  const parsed = ReminderSchema.parse(item);
+  assert.equal(parsed.category, 'errand');
 });
